@@ -4,6 +4,13 @@ from datetime import datetime
 from ultralytics import YOLO
 from model import Person
 from database import session, engine
+from tracking.bytetrack.byte_tracker import BYTETracker
+from tracking.util import YamlParser
+from argparse import Namespace
+import numpy as np
+import torch
+
+# print(torch.cuda.is_available())
 
 # ==== Config ====
 MODEL_PATH = 'yolov8n.pt'
@@ -19,7 +26,7 @@ session = session(bind=engine)
 
 # ==== Queue Tracker ====
 class QueueTracker:
-    def __init__(self, model, waiting_mask_path, serving_mask_path, stuf_mask_path, frame_size, exclude_ids=None):
+    def __init__(self, model, waiting_mask_path, serving_mask_path, stuf_mask_path, frame_size):
         self.model = model
 
         # Maskalarni grayscale holatda yuklab, videoga moslashtiramiz
@@ -39,8 +46,15 @@ class QueueTracker:
         self.stuff_enter_time = {}  # Hodimlar kadrga kirgan vaqt
         self.enter_time = {}  # Obyekt kadrga  kirgan vaqt  (kutish zonasi uchun)
         self.start_service = {}  # Xizmat ko‘rsatish jarayoni boshlangan vaqtni saqlaydi.
-        self.exclude_ids = set(exclude_ids) if exclude_ids else set()  # E’tiborga olinmaydigan ID’larni saqlaydi.
         self.is_servise = {}  # servise korsatilgan yoki yoqligini tekshirish (True, False korinishida)
+
+        # Tracking uchun
+        yaml = YamlParser()
+        bytetrack_args = yaml._load_yaml_file('tracking/bytetrack/config/bytetrack.yaml')
+        if isinstance(bytetrack_args, dict):
+            bytetrack_args = Namespace(**bytetrack_args)
+        self.tracker = BYTETracker(bytetrack_args)
+        print('ByteTrack tracker loaded successfully')
 
     # Aniqlangan odam markaziy nuqtasi maska ichidami yoki yoqligi tekshiriladi
     def is_inside_mask(self, mask, x, y):
@@ -54,32 +68,47 @@ class QueueTracker:
 
     def update(self, frame):
         # YOLO modelidan natijani olish (odam kardinatalari)
-        results = self.model.track(frame, persist=True, classes=0, conf=0.5)[0]
+        results = self.model.predict(frame, classes=0, conf=0.5)[0]
         current_time = datetime.now()
         serving_count, waiting_count, stuff_count = 0, 0, 0
 
-        if results.boxes.id is None:
+        # Tracking uchun
+        boxes = results.boxes.xyxy.cpu().numpy().astype(np.float32)
+        scores = results.boxes.conf.cpu().numpy().astype(np.float32)
+
+        im_h, im_w = frame.shape[:2]
+        online_targets = self.tracker.update(
+            boxes,
+            scores,
+            img_info=(im_h, im_w),  # ByteTrack update parametrlari bo‘yicha
+            img_size=[im_h, im_w, 3]
+        )
+
+        if len(online_targets) == 0:
             return frame
 
-        active_ids = set()  # id larni tekshirish uchun (kadrda yoki kadrdan chiqib ketmagankigini)
+        for t in online_targets:
+            tlwh = t.tlwh
+            track_id = int(t.track_id)
 
-        for box, track_id in zip(results.boxes.xyxy, results.boxes.id):
-            track_id = int(track_id)
-
-            active_ids.add(track_id)
-
-            x1, y1, x2, y2 = map(int, box[:4])  # odam kordinatasi 2  ta nuqta joylashuvi
+            x1, y1, w, h = tlwh
+            x2, y2 = x1 + w, y1 + h
+            x1, y1, x2, y2 = map(int, [x1, y1, x2, y2])  # odam kordinatasi 2  ta nuqta joylashuvi
             cx, cy = (x1 + x2) // 2, (y1 + y2) // 2  # odam kordinatasi markazi
 
             # ❗ Birinchi kirganda enter_time ni yozish
-            person = session.query(Person).filter_by(track_id=track_id).first()
-            if not person:
-                person = Person(
-                    track_id=track_id,
-                    enter_time=current_time  # ✅ Kirish vaqti
-                )
-                session.add(person)
-                session.commit()
+            if track_id in self.enter_time:
+                appear_secs = (current_time - self.enter_time[track_id]).total_seconds()
+                person = session.query(Person).filter_by(track_id=track_id).first()
+
+                # 2 soniyadan oshsa va bazaga yozilmagan bo‘lsa – DB ga saqlash
+                if not person and appear_secs >= 3:
+                    person = Person(
+                        track_id=track_id,
+                        enter_time=self.enter_time[track_id]
+                    )
+                    session.add(person)
+                    session.commit()
 
             # Hudud ichida ekanligini aniqlash
             in_serving = self.is_inside_mask(self.serving_mask, cx, cy)
@@ -94,7 +123,7 @@ class QueueTracker:
             else:
                 wait_time = (current_time - self.enter_time.get(track_id, current_time)).total_seconds()
                 person = session.query(Person).filter_by(track_id=track_id).first()
-                if not self.is_servise.get(track_id, False):
+                if person and not self.is_servise.get(track_id, False):
                     person.wait_time = wait_time
                     session.commit()
 
@@ -109,7 +138,7 @@ class QueueTracker:
             else:
                 service_secs = (current_time - self.start_service.get(track_id, current_time)).total_seconds()
                 person = session.query(Person).filter_by(track_id=track_id).first()
-                if person.service_time == 0:
+                if person and person.service_time == 0:
                     person.service_time = service_secs
                     session.commit()
 
@@ -149,20 +178,19 @@ class QueueTracker:
         #  ✔️ Kadrdan chiqqan odamlarni aniqlash
         finished_ids = set(self.enter_time.keys()) | set(self.start_service.keys()) | set(
             self.stuff_enter_time.keys())
-        print(finished_ids)
-        finished_ids -= active_ids  # endi faqat chiqib ketgan odamlar qoladi
+        current_ids = {int(t.track_id) for t in online_targets}
+        finished_ids -= current_ids
 
         if finished_ids is not None:
             for i in finished_ids:
-
                 person = session.query(Person).filter_by(track_id=i).first()
                 if person and person.exit_time is None:
                     person.exit_time = current_time
                     session.commit()
 
-                self.enter_time.pop(i, None)
-                self.start_service.pop(i, None)
-                self.stuff_enter_time.pop(i, None)
+                    self.enter_time.pop(i, None)
+                    self.start_service.pop(i, None)
+                    self.stuff_enter_time.pop(i, None)
 
         #         # ❗ Id yoqolgach osha frameni saqlab olish
         #         # timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
